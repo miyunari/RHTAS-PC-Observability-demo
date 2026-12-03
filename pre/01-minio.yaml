@@ -1,0 +1,104 @@
+# MinIO S3 server: a single container on a small PVC.
+#
+# This follows the recipe the tempo-operator upstream e2e tests use
+# (tests/e2e/*/00-install-storage.yaml in github.com/grafana/tempo-operator):
+# an Alpine-based image shipping the minio binary, with buckets created by
+# plain `mkdir` before the server starts (in MinIO single-node FS mode every
+# directory under the storage root is a bucket - no `mc` bootstrap job needed).
+#
+# NOTE: quay.io/minio/minio requires authenticated pulls since mid-2025, which
+# is why the upstream test-utils image is used instead of the official one.
+# The credentials below (tempo/supersecret) are the ones used by the upstream
+# e2e tests - fine for a POC, change them for anything longer-lived.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: minio-data
+  namespace: minio
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  # storageClassName omitted -> cluster default (gp3-csi on this cluster)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+  namespace: minio
+  labels:
+    app.kubernetes.io/name: minio
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: minio
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: minio
+    spec:
+      # no explicit securityContext: admission auto-assigns an fsGroup from
+      # the namespace allocation, which makes the PVC writable for the
+      # randomly-assigned restricted-v2 UID
+      containers:
+        - name: minio
+          image: ghcr.io/grafana/tempo-operator/test-utils:sha-0fc5ef0
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              mkdir -p /storage/tempo && \
+              exec minio server /storage
+          env:
+            - name: MINIO_ACCESS_KEY
+              value: tempo
+            - name: MINIO_SECRET_KEY
+              value: supersecret
+          ports:
+            - containerPort: 9000
+              name: api
+          volumeMounts:
+            - mountPath: /storage
+              name: storage
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: api
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: api
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: storage
+          persistentVolumeClaim:
+            claimName: minio-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: minio
+  labels:
+    app.kubernetes.io/name: minio
+spec:
+  ports:
+    - name: api
+      port: 9000
+      protocol: TCP
+      targetPort: api
+  selector:
+    app.kubernetes.io/name: minio

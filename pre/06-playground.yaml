@@ -1,0 +1,28 @@
+# Playground namespace: where CI builds will run and images will be
+# deployed + verified.
+#
+# - Label "policy.rhtas.com/include: true" opts the namespace into
+#   policy-controller admission (unsigned images are rejected here).
+# - ServiceAccount "signer" is the identity CI builds will sign with
+#   (cosign keyless: a projected token of this SA is exchanged for a
+#   Fulcio certificate). The ClusterImagePolicy applied by
+#   scripts/wire-policy-controller.sh pins the accepted identity to
+#   exactly this service account.
+#
+# PORTABILITY: no cluster-specific values in this manifest.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: playground
+  labels:
+    policy.rhtas.com/include: "true"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: signer
+  namespace: playground
+  annotations:
+    description: >-
+      CI builds sign images with this identity (keyless, via projected
+      service-account tokens; the token audience is "sigstore").

@@ -1,0 +1,62 @@
+# RBAC for the signed-image flow (scripts/sign-workload-image.sh).
+#
+# The image being signed lives in the internal registry repository of the
+# trace-signer namespace (cosign-tracing). For the full keyless
+# sign -> verify -> admit round:
+#
+#   - SA playground/signer needs PUSH access there (cosign pushes the
+#     signature manifest into the same repository)
+#   - pods in the policy-enforced playground need PULL access there
+#     (the admitted workload runs the signed image)
+#   - the policy-controller-webhook needs PULL access there too (it fetches
+#     the signature manifest during verification)
+#
+# The signing identity is playground/signer — the exact identity the
+# ClusterImagePolicy accepts (see scripts/wire-policy-controller.sh).
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: signer-image-builder
+  namespace: trace-signer
+  annotations:
+    description: allow playground/signer to push image signatures to this repository
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-builder
+subjects:
+  - kind: ServiceAccount
+    name: signer
+    namespace: playground
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: playground-image-puller
+  namespace: trace-signer
+  annotations:
+    description: allow playground pods to pull the signed image from this repository
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-puller
+subjects:
+  - kind: Group
+    name: system:serviceaccounts:playground
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: webhook-image-puller
+  namespace: trace-signer
+  annotations:
+    description: allow the policy-controller webhook to fetch signatures from this repository
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-puller
+subjects:
+  - kind: Group
+    name: system:serviceaccounts:policy-controller-operator
+

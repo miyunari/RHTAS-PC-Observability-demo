@@ -1,0 +1,103 @@
+# Build the OTel-instrumented cosign from the miyunari/cosign "tracing"
+# branch into the internal registry.
+#
+# Runs in a dedicated namespace (NOT policy-enforced): the build pod uses
+# unsigned base images (golang, ubi-minimal), which the policy-controller
+# webhook in labeled namespaces would deny. Fulcio's meta-issuer accepts
+# any cluster service-account token, so the signer workload here can sign
+# keyless with its own identity — no dependency on the playground/signer
+# admission setup.
+#
+# Two build flavors, same output tag (cosign-tracing:tracing):
+#   - cosign-tracing:     git source (github.com/miyunari/cosign, tracing
+#                         branch — includes all required fixes)
+#   - cosign-tracing-bin: binary source — build from ANY local checkout
+#     of the fork (uncommitted experiments):
+#       oc start-build -n trace-signer cosign-tracing-bin --from-dir=<dir>
+#
+# Rebuild after pushing new commits to the tracing branch:
+#   oc start-build -n trace-signer cosign-tracing
+#
+# PORTABILITY: no cluster-specific values.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: trace-signer
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: signer
+  namespace: trace-signer
+---
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: cosign-tracing
+  namespace: trace-signer
+spec:
+  lookupPolicy:
+    local: true
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: cosign-tracing
+  namespace: trace-signer
+spec:
+  runPolicy: Serial
+  source:
+    git:
+      uri: https://github.com/miyunari/cosign
+      ref: tracing
+    # Inline Dockerfile (the repo's own Dockerfile is ko-based).
+    # /tmp is used for caches and outputs because OpenShift docker builds
+    # run as a non-root arbitrary UID.
+    dockerfile: |
+      FROM docker.io/library/golang:1.26 AS build
+      ENV GOCACHE=/tmp/gocache GOPATH=/tmp/gopath
+      WORKDIR /src
+      COPY . .
+      RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/cosign ./cmd/cosign
+
+      FROM registry.access.redhat.com/ubi9/ubi-minimal
+      COPY --from=build /tmp/cosign /usr/local/bin/cosign
+      ENTRYPOINT ["cosign"]
+  strategy:
+    dockerStrategy: {}
+  output:
+    to:
+      kind: ImageStreamTag
+      name: cosign-tracing:tracing
+  triggers: []
+---
+# Binary-source variant: build from a local checkout of the fork
+# (e.g. with local, uncommitted experiments). The Dockerfile is identical
+# to the git-source BuildConfig above.
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: cosign-tracing-bin
+  namespace: trace-signer
+spec:
+  runPolicy: Serial
+  source:
+    binary: {}
+    dockerfile: |
+      FROM docker.io/library/golang:1.26 AS build
+      ENV GOCACHE=/tmp/gocache GOPATH=/tmp/gopath
+      WORKDIR /src
+      COPY . .
+      RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/cosign ./cmd/cosign
+
+      FROM registry.access.redhat.com/ubi9/ubi-minimal
+      COPY --from=build /tmp/cosign /usr/local/bin/cosign
+      ENTRYPOINT ["cosign"]
+  strategy:
+    dockerStrategy: {}
+  output:
+    to:
+      kind: ImageStreamTag
+      name: cosign-tracing:tracing
+  triggers: []

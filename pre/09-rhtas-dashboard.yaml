@@ -1,0 +1,374 @@
+# RHTAS metrics dashboards in the OpenShift console.
+#
+# Four pieces (requires pre/00..06 and the COO tracing stack from part 1):
+#   1. MonitoringStack "rhtas" — the COO in-cluster monitoring stack: a
+#      Prometheus (2 replicas) that discovers ServiceMonitors labeled
+#      app.kubernetes.io/part-of=trusted-artifact-signer. NOTE: the obo
+#      Prometheus only watches the monitoring.rhobs/v1 ServiceMonitor
+#      group, while the RHTAS operator creates monitoring.coreos.com/v1
+#      monitors — run scripts/mirror-service-monitors.sh after applying
+#      this to mirror them (see INSTALL.md step 13).
+#   2. UIPlugin "monitoring" (type Monitoring, perses enabled) — adds
+#      Observe -> Dashboards (Perses) to the console (COO Dev Preview).
+#   3. PersesDatasource — the MonitoringStack Prometheus (in-cluster,
+#      plain HTTP, no auth).
+#   4. PersesDashboard — RHTAS overview: signing activity, transparency
+#      log growth, request rates, API latencies, gRPC traffic.
+#
+# Apply with --server-side (the dashboard uses JSON $ref pointers):
+#   oc apply --server-side -f pre/09-rhtas-dashboard.yaml
+#   scripts/mirror-service-monitors.sh
+#
+# PORTABILITY: all endpoints are fixed in-cluster service DNS names.
+---
+apiVersion: monitoring.rhobs/v1alpha1
+kind: MonitoringStack
+metadata:
+  name: rhtas
+  namespace: rhtas
+spec:
+  resourceSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: trusted-artifact-signer
+  retention: 1d
+---
+apiVersion: observability.openshift.io/v1alpha1
+kind: UIPlugin
+metadata:
+  name: monitoring
+spec:
+  type: Monitoring
+  monitoring:
+    perses:
+      enabled: true
+---
+apiVersion: perses.dev/v1alpha2
+kind: PersesDatasource
+metadata:
+  name: rhtas-prometheus
+  namespace: rhtas
+spec:
+  config:
+    default: true
+    display:
+      name: RHTAS Prometheus
+    plugin:
+      kind: PrometheusDatasource
+      spec:
+        proxy:
+          kind: HTTPProxy
+          spec:
+            url: http://rhtas-prometheus.rhtas.svc.cluster.local:9090
+---
+apiVersion: perses.dev/v1alpha2
+kind: PersesDashboard
+metadata:
+  name: rhtas-overview
+  namespace: rhtas
+spec:
+  config:
+    display:
+      name: RHTAS Overview
+    panels:
+      "0_0":
+        kind: Panel
+        spec:
+          display:
+            name: Components up
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+              thresholds:
+                steps:
+                  - color: red
+                    value: 0
+                  - color: green
+                    value: 5
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(up{namespace="rhtas", job!~"prometheus-self|alertmanager-self"})
+      "0_1":
+        kind: Panel
+        spec:
+          display:
+            name: Certificates issued
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(fulcio_new_certs)
+      "0_2":
+        kind: Panel
+        spec:
+          display:
+            name: Tlog entries
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(rekor_new_entries)
+      "0_3":
+        kind: Panel
+        spec:
+          display:
+            name: Trillian tree size
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: max(last_sth_treesize)
+      "0_4":
+        kind: Panel
+        spec:
+          display:
+            name: TSA cert days remaining
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+              thresholds:
+                steps:
+                  - color: red
+                    value: 0
+                  - color: yellow
+                    value: 30
+                  - color: green
+                    value: 90
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: timestamp_authority_certificate_valid_days_remaining
+      "1_0":
+        kind: Panel
+        spec:
+          display:
+            name: Signing rate (certs / tlog entries / trillian)
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(rate(fulcio_new_certs[2m]))
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(rate(rekor_new_entries[2m]))
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(rate(entries_added[2m]))
+      "2_0":
+        kind: Panel
+        spec:
+          display:
+            name: HTTP requests by component
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum by (job) (rate(http_requests_total{namespace="rhtas"}[2m]))
+      "3_0":
+        kind: Panel
+        spec:
+          display:
+            name: Rekor API latency p99 (by path)
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: histogram_quantile(0.99, sum by (le, path) (rate(rekor_api_latency_bucket[5m])))
+      "3_1":
+        kind: Panel
+        spec:
+          display:
+            name: Fulcio API latency p99
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: histogram_quantile(0.99, sum by (le) (rate(fulcio_api_latency_bucket[5m])))
+      "3_2":
+        kind: Panel
+        spec:
+          display:
+            name: TSA latency p99
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: histogram_quantile(0.99, sum by (le) (rate(timestamp_authority_latency_by_api_bucket[5m])))
+      "4_0":
+        kind: Panel
+        spec:
+          display:
+            name: gRPC requests by method (Trillian)
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum by (grpc_method) (rate(grpc_server_handled_total{namespace="rhtas"}[2m]))
+    layouts:
+      # Layout synced from the live dashboard (edited in the OpenShift
+      # console, 2026-12-03): stats stacked in a left column, charts in
+      # two columns to the right. Note: "y" must stay quoted — unquoted,
+      # YAML 1.1 parses it as boolean true.
+      - kind: Grid
+        spec:
+          display:
+            title: RHTAS
+            collapse:
+              open: true
+          items:
+            - x: 0
+              "y": 0
+              width: 6
+              height: 6
+              content:
+                $ref: "#/spec/panels/0_0"
+            - x: 0
+              "y": 6
+              width: 6
+              height: 6
+              content:
+                $ref: "#/spec/panels/0_1"
+            - x: 0
+              "y": 12
+              width: 6
+              height: 6
+              content:
+                $ref: "#/spec/panels/0_2"
+            - x: 0
+              "y": 18
+              width: 6
+              height: 6
+              content:
+                $ref: "#/spec/panels/0_3"
+            - x: 6
+              "y": 18
+              width: 8
+              height: 6
+              content:
+                $ref: "#/spec/panels/0_4"
+            - x: 6
+              "y": 0
+              width: 8
+              height: 6
+              content:
+                $ref: "#/spec/panels/1_0"
+            - x: 14
+              "y": 0
+              width: 8
+              height: 6
+              content:
+                $ref: "#/spec/panels/2_0"
+            - x: 6
+              "y": 6
+              width: 8
+              height: 6
+              content:
+                $ref: "#/spec/panels/3_0"
+            - x: 6
+              "y": 12
+              width: 8
+              height: 6
+              content:
+                $ref: "#/spec/panels/3_1"
+            - x: 14
+              "y": 12
+              width: 8
+              height: 6
+              content:
+                $ref: "#/spec/panels/3_2"
+            - x: 14
+              "y": 6
+              width: 8
+              height: 6
+              content:
+                $ref: "#/spec/panels/4_0"
+    duration: 1h
+    refreshInterval: 0s

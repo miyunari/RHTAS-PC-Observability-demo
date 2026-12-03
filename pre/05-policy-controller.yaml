@@ -1,0 +1,71 @@
+# Sigstore policy-controller (Red Hat build) via OLM.
+#
+# The operator (subscription in openshift-operators, AllNamespaces) deploys
+# the policy-controller admission webhook when a PolicyController CR exists.
+#
+# The webhook only acts on namespaces labeled:
+#     policy.rhtas.com/include: "true"
+# (see pre/06-playground.yaml). Unlabeled namespaces are untouched.
+#
+# What images are accepted is defined by the ClusterImagePolicy applied by
+# scripts/wire-policy-controller.sh (keyless verification against RHTAS).
+#
+# TRACING: the webhook env below points the OTel SDK at the COO-managed
+# collector (fixed service DNS name — portable). The stock webhook ignores
+# these variables; the instrumented build exports its traces with them.
+# The image block runs the instrumented webhook (OTel-instrumented build);
+# the PolicyController CR spec is the chart values, and image.repository/
+# version support tags and sha256: digests. scripts/set-otel-images.sh
+# patches the same fields (plus the RHTAS component images).
+#
+# PORTABILITY: no cluster-specific values in this manifest.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: policy-controller-operator
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: policy-controller-operator
+  namespace: openshift-operators
+spec:
+  channel: stable
+  installPlanApproval: Automatic
+  name: policy-controller-operator
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+---
+apiVersion: rhtas.charts.redhat.com/v1alpha1
+kind: PolicyController
+metadata:
+  name: policy-controller
+  namespace: policy-controller-operator
+spec:
+  policy-controller:
+    cosign:
+      webhookName: "policy.rhtas.com"
+    webhook:
+      name: webhook
+      extraArgs:
+        webhook-name: policy.rhtas.com
+        mutating-webhook-name: defaulting.clusterimagepolicy.rhtas.com
+        validating-webhook-name: validating.clusterimagepolicy.rhtas.com
+      failurePolicy: Fail
+      namespaceSelector:
+        matchExpressions:
+          - key: policy.rhtas.com/include
+            operator: In
+            values: ["true"]
+      webhookNames:
+        defaulting: "defaulting.clusterimagepolicy.rhtas.com"
+        validating: "validating.clusterimagepolicy.rhtas.com"
+      env:
+        OTEL_EXPORTER_OTLP_ENDPOINT: http://tracing-collector.observability.svc.cluster.local:4317
+        OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+        OTEL_SERVICE_NAME: policy-controller-webhook
+      image:                                      # instrumented build (OTel traces)
+        repository: ghcr.io/miyunari/policy-controller-webhook
+        version: tracing-2
+        pullPolicy: Always

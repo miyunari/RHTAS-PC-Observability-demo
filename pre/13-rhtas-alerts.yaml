@@ -1,0 +1,130 @@
+# Alerting rules for the RHTAS stack, evaluated by the COO
+# MonitoringStack Prometheus (pre/09) and notified through its
+# Alertmanager.
+#
+# The label app.kubernetes.io/part-of=trusted-artifact-signer is REQUIRED:
+# the MonitoringStack's ruleSelector selects rules by it (same mechanism
+# as the mirrored ServiceMonitors — see scripts/mirror-service-monitors.sh).
+#
+# What is alertable here (the trace-signer workload signs once a minute,
+# the policy-prober causes one admission denial per minute by design):
+#   - a signing stall = fulcio_new_certs / rekor_new_entries stop growing
+#   - failing signing requests = 5xx rates on fulcio/rekor/tsa APIs
+#   - trillian gRPC errors
+#   - components down, TSA certificate expiring
+#
+# The Alertmanager web UI is exposed via the route below (the OpenShift
+# console's Observe -> Alerting page only shows platform alerts, not
+# MonitoringStack ones).
+---
+apiVersion: monitoring.rhobs/v1
+kind: PrometheusRule
+metadata:
+  name: rhtas-signing-alerts
+  namespace: rhtas
+  labels:
+    app.kubernetes.io/part-of: trusted-artifact-signer
+spec:
+  groups:
+    - name: rhtas.signing
+      rules:
+        - alert: SigningWorkloadStalled
+          expr: sum(increase(fulcio_new_certs[5m])) == 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: No certificates issued for ~7 minutes
+            description: >-
+              Fulcio has not issued any certificate in the last 5 minutes.
+              The trace-signer workload is expected to sign once per
+              minute — a stall means keyless signing is failing or stopped
+              (check: oc -n trace-signer logs deploy/trace-signer).
+        - alert: TransparencyLogStalled
+          expr: sum(increase(rekor_new_entries[5m])) == 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: No transparency log entries for ~7 minutes
+            description: >-
+              Rekor has not accepted any new entry in the last 5 minutes.
+        - alert: FulcioHighErrorRate
+          expr: sum(rate(http_requests_total{job="fulcio-server", code=~"5.."}[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Fulcio returning 5xx
+            description: >-
+              Fulcio is failing signing requests (HTTP 5xx) continuously
+              for 5 minutes.
+        - alert: RekorHighErrorRate
+          expr: sum(rate(http_requests_total{job="rekor-server", code=~"5.."}[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Rekor returning 5xx
+            description: >-
+              Rekor is failing requests (HTTP 5xx) continuously for
+              5 minutes.
+        - alert: TSAHighErrorRate
+          expr: sum(rate(http_requests_total{job="tsa-server", code=~"5.."}[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Timestamp authority returning 5xx
+            description: >-
+              The TSA is failing timestamp requests (HTTP 5xx)
+              continuously for 5 minutes.
+        - alert: TrillianGRPCErrors
+          expr: sum(rate(grpc_server_handled_total{namespace="rhtas", grpc_code!="OK"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Trillian gRPC errors
+            description: >-
+              Trillian logserver/logsigner report failed gRPC calls
+              (non-OK status codes).
+    - name: rhtas.availability
+      rules:
+        - alert: RHTASComponentDown
+          expr: up{namespace="rhtas", job!~"prometheus-self|alertmanager-self"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: 'RHTAS component down: {{ $labels.job }}'
+            description: >-
+              The scrape target {{ $labels.job }} has been unreachable
+              for 2 minutes.
+        - alert: TSACertificateExpiringSoon
+          expr: timestamp_authority_certificate_valid_days_remaining < 30
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: TSA certificate expires in {{ $value }} days
+            description: >-
+              The timestamp authority's signing certificate expires in
+              less than 30 days — renew it.
+---
+# Expose the MonitoringStack's Alertmanager web UI (firing alerts,
+# silences). The console's own Observe -> Alerting page only covers the
+# platform Prometheus, not MonitoringStacks.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: rhtas-alertmanager
+  namespace: rhtas
+spec:
+  to:
+    kind: Service
+    name: rhtas-alertmanager
+  port:
+    targetPort: web
+  tls:
+    termination: edge

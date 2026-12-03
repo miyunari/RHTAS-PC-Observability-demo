@@ -1,0 +1,12 @@
+# Namespaces for the observability POC:
+#   minio         - single-container S3 server (object storage for Tempo traces)
+#   observability - COO-managed tracing stack (TempoStack + OTel collector)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: minio
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability

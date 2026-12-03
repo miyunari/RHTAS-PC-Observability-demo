@@ -1,0 +1,129 @@
+# Continuous signing workload for trace generation.
+#
+# A single pod (namespace trace-signer, ServiceAccount "signer") that loops:
+# append a line to /work/payload.txt, then keyless-sign it with the
+# instrumented cosign (image built by pre/07-cosign-tracing-build.yaml)
+# against the in-cluster RHTAS services. Every round produces the trace
+# flow from sigstore/cosign#4101:
+#
+#   cosign ──► fulcio (certificate issuance)
+#        └──► tsa-server (RFC 3161 timestamp)
+#        └──► rekor-server (transparency log entry)
+#                    └──► trillian-logserver (Merkle tree write)
+#
+# (server-side spans exist for fulcio/tsa/trillian-logserver once their
+# instrumented images are rolled out; rekor needs its ENTRYPOINT fix, tuf
+# is a static file server — see docs/image-overrides.md.)
+#
+# Keyless identity: projected service-account token (audience "sigstore",
+# auto-rotated by kubelet) from the "signer" SA — the exact identity the
+# ClusterImagePolicy accepts. Services are reached via plain-HTTP service
+# DNS names: portable, no cluster-specific values.
+#
+# Tunables (env on the deployment):
+#   SIGN_INTERVAL  seconds between signing rounds (default 60)
+#   OTEL_ENDPOINT  OTLP gRPC collector endpoint
+#   FULCIO_URL / REKOR_URL / TSA_URL  service endpoints
+#   (TSA_URL is the full RFC 3161 endpoint incl. /api/v1/timestamp)
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trace-signer-script
+  namespace: trace-signer
+data:
+  sign-loop.sh: |
+    #!/bin/sh
+    # Append a line to the payload and keyless-sign it, forever.
+    set -u
+    PAYLOAD=/work/payload.txt
+    BUNDLE=/work/bundle.json
+    TOKEN=/var/oidc/token
+    INTERVAL="${SIGN_INTERVAL:-60}"
+    FULCIO="${FULCIO_URL:-http://fulcio-server.rhtas.svc.cluster.local:80}"
+    REKOR="${REKOR_URL:-http://rekor-server.rhtas.svc.cluster.local:80}"
+    TSA="${TSA_URL:-http://tsa-server.rhtas.svc.cluster.local:3000/api/v1/timestamp}"
+    OTEL="${OTEL_ENDPOINT:-tracing-collector.observability.svc.cluster.local:4317}"
+
+    echo "trace-signer: signing ${PAYLOAD} every ${INTERVAL}s"
+    echo "  fulcio=${FULCIO} rekor=${REKOR} tsa=${TSA} otel=${OTEL}"
+
+    i=0
+    while :; do
+      i=$((i + 1))
+      echo "workload round ${i} $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$PAYLOAD"
+      if cosign \
+          --tracing-enabled \
+          --tracing-endpoint "$OTEL" \
+          --tracing-insecure \
+          sign-blob \
+          --use-signing-config=false \
+          --yes \
+          --fulcio-url "$FULCIO" \
+          --rekor-url "$REKOR" \
+          --timestamp-server-url "$TSA" \
+          --identity-token "$(cat "$TOKEN")" \
+          --bundle "$BUNDLE" \
+          "$PAYLOAD" > /work/last-sign.log 2>&1; then
+        echo "round ${i}: signed ok"
+      else
+        echo "round ${i}: sign FAILED"
+        cat /work/last-sign.log
+      fi
+      sleep "$INTERVAL"
+    done
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trace-signer
+  namespace: trace-signer
+  labels:
+    app: trace-signer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: trace-signer
+  template:
+    metadata:
+      labels:
+        app: trace-signer
+    spec:
+      serviceAccountName: signer
+      containers:
+        - name: signer
+          image: cosign-tracing:tracing
+          command: ["/bin/sh", "/usr/local/bin/sign-loop.sh"]
+          env:
+            - name: SIGN_INTERVAL
+              value: "60"
+          volumeMounts:
+            - name: script
+              mountPath: /usr/local/bin/sign-loop.sh
+              subPath: sign-loop.sh
+            - name: work
+              mountPath: /work
+            - name: oidc
+              mountPath: /var/oidc
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: script
+          configMap:
+            name: trace-signer-script
+            defaultMode: 0755
+        - name: work
+          emptyDir: {}
+        - name: oidc
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: sigstore
+                  expirationSeconds: 3600

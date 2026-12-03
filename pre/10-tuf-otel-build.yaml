@@ -1,0 +1,68 @@
+# Build the OTel-instrumented TUF server (drop-in replacement for the
+# RHTAS tuf container) into the internal registry.
+#
+# The RHTAS tuf component is a static ubi9/httpd-24 file server — nothing
+# to instrument. This image replaces it with a Go file server
+# (images/tuf-otel/main.go) wrapped in otelhttp, installed as
+# /usr/local/bin/run-httpd: the name the RHTAS operator's tuf startup
+# script execs. The dummy /etc/httpd/conf.d/mod_security.conf satisfies
+# the script's sed+grep preamble (it must find "rotatelogs" in the file).
+#
+# Result: the policy-controller webhook's requests to tuf continue the
+# trace — client span (webhook) + server span (tuf) in one trace.
+#
+# Binary build (the source lives in this repo, not in git):
+#   oc start-build -n rhtas tuf-otel --from-dir=images/tuf-otel
+#
+# Then roll it out (default in scripts/set-otel-images.sh):
+#   scripts/set-otel-images.sh
+#
+# PORTABILITY: the ImageStream ref used by the swap script is the fixed
+# internal-registry service DNS name — identical on every cluster; the
+# image itself must be rebuilt per cluster (step above).
+---
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: tuf-otel
+  namespace: rhtas
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: tuf-otel
+  namespace: rhtas
+spec:
+  runPolicy: Serial
+  source:
+    binary: {}
+    # /tmp for caches/outputs: OpenShift docker builds run as an
+    # arbitrary non-root UID. go mod init+tidy resolves current module
+    # versions at build time (no vendored go.mod to maintain).
+    dockerfile: |
+      FROM docker.io/library/golang:1.26 AS build
+      ENV GOCACHE=/tmp/gocache GOPATH=/tmp/gopath
+      WORKDIR /src
+      COPY main.go .
+      RUN go mod init tuf-otel && go mod tidy && \
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/run-httpd .
+
+      FROM registry.access.redhat.com/ubi9:latest
+      COPY --from=build /out/run-httpd /usr/local/bin/run-httpd
+      # Satisfy the RHTAS operator's tuf startup script:
+      #   sed -i 's#SecAuditLog ...#...rotatelogs...#' mod_security.conf
+      #   grep -q rotatelogs mod_security.conf || exit 1
+      #   exec run-httpd
+      # ubi9 provides sh/sed/grep; the config already contains
+      # "rotatelogs" so sed's substitution is a no-op and grep passes.
+      RUN mkdir -p /etc/httpd/conf.d && \
+          echo 'SecAuditLog "|/usr/sbin/rotatelogs -n 3 /var/log/httpd/modsec_audit.log 10M"' \
+            > /etc/httpd/conf.d/mod_security.conf
+      EXPOSE 8080
+  strategy:
+    dockerStrategy: {}
+  output:
+    to:
+      kind: ImageStreamTag
+      name: tuf-otel:tracing
+  triggers: []

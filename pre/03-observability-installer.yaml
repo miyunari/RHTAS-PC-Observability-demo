@@ -1,0 +1,43 @@
+# Tracing capability: Tempo + OpenTelemetry operator + collector
+# + distributed-tracing console UI plugin, all managed by COO.
+#
+# When this CR is applied, COO will:
+#   - create OLM subscriptions for tempo-product and opentelemetry-product
+#     (redhat-operators, channel stable, in the COO namespace)
+#   - deploy TempoStack "tracing" in namespace "observability":
+#     gateway enabled, single tenant "application" in OpenShift mode
+#     (queries are authorized with the console user's OAuth token)
+#   - deploy OpenTelemetryCollector "tracing" (Deployment mode) receiving
+#     OTLP gRPC/HTTP, Jaeger and Zipkin, exporting to the Tempo gateway
+#   - create cluster-scoped UIPlugin "distributed-tracing"
+#     (web console: Observe -> Traces)
+#
+# The S3 credentials match pre/01-minio.yaml. Only the secret part of the
+# key lives in the Secret; accessKeyID is part of the CR (as the COO API
+# defines it).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-tracing-key
+  namespace: observability
+stringData:
+  access_key_secret: supersecret
+---
+apiVersion: observability.openshift.io/v1alpha1
+kind: ObservabilityInstaller
+metadata:
+  name: tracing
+  namespace: observability
+spec:
+  capabilities:
+    tracing:
+      enabled: true
+      storage:
+        objectStorage:
+          s3:
+            bucket: tempo
+            endpoint: http://minio.minio.svc.cluster.local:9000
+            accessKeyID: tempo
+            accessKeySecret:
+              name: minio-tracing-key
+              key: access_key_secret

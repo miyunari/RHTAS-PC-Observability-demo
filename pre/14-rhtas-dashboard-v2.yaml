@@ -1,0 +1,344 @@
+# RHTAS Signing Overview v2 — second dashboard, inspired by the official
+# rhtas-console-ui (https://github.com/securesign/rhtas-console-ui):
+# its trust-root page shows "Certificate health" + certificate details,
+# its artifacts page shows signatures/attestations/rekor entries per
+# artifact, and its Monitoring page is an empty placeholder. This
+# dashboard mirrors that information architecture with the metrics that
+# actually exist (see docs/image-overrides.md for the metric inventory):
+#
+#   Certificate health  -> certs issued (total/rate), TSA cert validity
+#   Signing activity    -> fulcio certs, rekor entries, trillian writes
+#   Transparency log    -> tree size growth
+#   Errors              -> 5xx by component, trillian gRPC errors
+#   Availability        -> components up
+#
+# NB: there are no revoked/pending/active/expired cert metrics — keyless
+# Fulcio certificates are ephemeral (no revocation by design); trust-root
+# certificate status lives in TUF metadata, not in Prometheus.
+#
+# Apply with --server-side (JSON $ref pointers):
+#   oc apply --server-side -f pre/14-rhtas-dashboard-v2.yaml
+---
+apiVersion: perses.dev/v1alpha2
+kind: PersesDashboard
+metadata:
+  name: rhtas-signing-overview-v2
+  namespace: rhtas
+spec:
+  config:
+    display:
+      name: RHTAS Signing Overview v2
+    panels:
+      "0_0":
+        kind: Panel
+        spec:
+          display:
+            name: Certificates issued
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(fulcio_new_certs)
+      "0_1":
+        kind: Panel
+        spec:
+          display:
+            name: TSA certificate days remaining
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+              thresholds:
+                steps:
+                  - color: red
+                    value: 0
+                  - color: yellow
+                    value: 30
+                  - color: green
+                    value: 90
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: timestamp_authority_certificate_valid_days_remaining
+      "0_2":
+        kind: Panel
+        spec:
+          display:
+            name: Tlog entries
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(rekor_new_entries)
+      "0_3":
+        kind: Panel
+        spec:
+          display:
+            name: Trillian tree size
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: max(last_sth_treesize)
+      "0_4":
+        kind: Panel
+        spec:
+          display:
+            name: Components up
+          plugin:
+            kind: StatChart
+            spec:
+              calculation: last
+              thresholds:
+                steps:
+                  - color: red
+                    value: 0
+                  - color: green
+                    value: 5
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(up{namespace="rhtas", job!~"prometheus-self|alertmanager-self"})
+      "1_0":
+        kind: Panel
+        spec:
+          display:
+            name: Certificate health - issuance rate (certs/min)
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(rate(fulcio_new_certs[5m])) * 60
+      "1_1":
+        kind: Panel
+        spec:
+          display:
+            name: Transparency log growth (tree size)
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: max by (logid) (last_sth_treesize)
+      "1_2":
+        kind: Panel
+        spec:
+          display:
+            name: Signing activity (certs / tlog entries / trillian writes)
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(rate(fulcio_new_certs[5m]))
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(rate(rekor_new_entries[5m]))
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum(rate(entries_added[5m]))
+      "2_0":
+        kind: Panel
+        spec:
+          display:
+            name: Failing requests (5xx by component)
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum by (job) (rate(http_requests_total{namespace="rhtas", code=~"5.."}[5m]))
+      "2_1":
+        kind: Panel
+        spec:
+          display:
+            name: Trillian gRPC errors (non-OK)
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: sum by (grpc_code) (rate(grpc_server_handled_total{namespace="rhtas", grpc_code!="OK"}[5m]))
+      "2_2":
+        kind: Panel
+        spec:
+          display:
+            name: API latency p99 (Rekor / Fulcio / TSA)
+          plugin:
+            kind: TimeSeriesChart
+            spec: {}
+          queries:
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: histogram_quantile(0.99, sum by (le) (rate(rekor_api_latency_bucket[5m])))
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: histogram_quantile(0.99, sum by (le) (rate(fulcio_api_latency_bucket[5m])))
+            - kind: TimeSeriesQuery
+              spec:
+                plugin:
+                  kind: PrometheusTimeSeriesQuery
+                  spec:
+                    datasource:
+                      kind: PrometheusDatasource
+                    query: histogram_quantile(0.99, sum by (le) (rate(timestamp_authority_latency_by_api_bucket[5m])))
+    layouts:
+      - kind: Grid
+        spec:
+          display:
+            title: RHTAS Signing Overview
+            collapse:
+              open: true
+          items:
+            - x: 0
+              "y": 0
+              width: 4
+              height: 4
+              content:
+                $ref: "#/spec/panels/0_0"
+            - x: 4
+              "y": 0
+              width: 4
+              height: 4
+              content:
+                $ref: "#/spec/panels/0_1"
+            - x: 8
+              "y": 0
+              width: 3
+              height: 4
+              content:
+                $ref: "#/spec/panels/0_2"
+            - x: 11
+              "y": 0
+              width: 3
+              height: 4
+              content:
+                $ref: "#/spec/panels/0_3"
+            - x: 14
+              "y": 0
+              width: 4
+              height: 4
+              content:
+                $ref: "#/spec/panels/0_4"
+            - x: 0
+              "y": 4
+              width: 6
+              height: 6
+              content:
+                $ref: "#/spec/panels/1_0"
+            - x: 6
+              "y": 4
+              width: 5
+              height: 6
+              content:
+                $ref: "#/spec/panels/1_1"
+            - x: 11
+              "y": 4
+              width: 7
+              height: 6
+              content:
+                $ref: "#/spec/panels/1_2"
+            - x: 0
+              "y": 10
+              width: 6
+              height: 6
+              content:
+                $ref: "#/spec/panels/2_0"
+            - x: 6
+              "y": 10
+              width: 5
+              height: 6
+              content:
+                $ref: "#/spec/panels/2_1"
+            - x: 11
+              "y": 10
+              width: 7
+              height: 6
+              content:
+                $ref: "#/spec/panels/2_2"
+    duration: 1h

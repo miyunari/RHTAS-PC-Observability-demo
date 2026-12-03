@@ -1,0 +1,132 @@
+# Policy-controller interaction prober.
+#
+# Repeatedly creates a pod in the policy-enforced playground namespace
+# using an unsigned image. The admission webhook (policy.rhtas.com)
+# intercepts the request, runs keyless verification (fetching TUF trust
+# material from the RHTAS tuf server) and denies it. Each round generates
+# the admission-flow traces: policy-controller-webhook spans + tuf server
+# spans (see pre/10) in one trace.
+#
+# Runs in the unlabeled trace-signer namespace (the probe pod itself must
+# not be subject to enforcement, and needs no image pulls in playground).
+# Talks to the Kubernetes API directly with its projected service-account
+# token — no kubectl needed, just curl.
+#
+# The denial (HTTP 400 + "admission webhook denied") is the expected
+# result; the prober logs it as OK.
+#
+# Tunables (env on the deployment): PROBE_INTERVAL (seconds, default 60).
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: policy-prober-script
+  namespace: trace-signer
+data:
+  probe-loop.sh: |
+    #!/bin/sh
+    set -u
+    INTERVAL="${PROBE_INTERVAL:-60}"
+    API=https://kubernetes.default.svc
+    TOKEN=/var/run/secrets/kubernetes.io/serviceaccount/token
+    CA=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    TARGET_NS="${TARGET_NAMESPACE:-playground}"
+    IMAGE="${PROBE_IMAGE:-registry.k8s.io/pause:3.9}"
+
+    echo "policy-prober: creating a pod in ${TARGET_NS} every ${INTERVAL}s (expected: denied)"
+
+    i=0
+    while :; do
+      i=$((i + 1))
+      name="policy-probe-$(date +%s)"
+      cat > /tmp/pod.json <<EOF
+    {"apiVersion":"v1","kind":"Pod","metadata":{"name":"${name}"},
+     "spec":{"restartPolicy":"Never",
+             "containers":[{"name":"probe","image":"${IMAGE}"}]}}
+    EOF
+      code=$(curl -s -o /tmp/resp.json -w '%{http_code}' --cacert "$CA" \
+        -H "Authorization: Bearer $(cat "$TOKEN")" \
+        -H 'Content-Type: application/json' \
+        -X POST --data @/tmp/pod.json \
+        "$API/api/v1/namespaces/${TARGET_NS}/pods")
+      if [ "$code" = "400" ] && grep -q 'admission webhook.*denied' /tmp/resp.json 2>/dev/null; then
+        echo "round ${i}: denied by policy webhook (as expected)"
+      else
+        echo "round ${i}: UNEXPECTED result HTTP ${code}:"
+        head -c 300 /tmp/resp.json; echo
+      fi
+      sleep "$INTERVAL"
+    done
+---
+# Allow the prober's service account to create (soon-denied) pods in the
+# policy-enforced playground namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: policy-prober
+  namespace: playground
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: policy-prober
+  namespace: playground
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: policy-prober
+subjects:
+  - kind: ServiceAccount
+    name: prober
+    namespace: trace-signer
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prober
+  namespace: trace-signer
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: policy-prober
+  namespace: trace-signer
+  labels:
+    app: policy-prober
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: policy-prober
+  template:
+    metadata:
+      labels:
+        app: policy-prober
+    spec:
+      serviceAccountName: prober
+      containers:
+        - name: prober
+          image: curlimages/curl
+          command: ["/bin/sh", "/usr/local/bin/probe-loop.sh"]
+          env:
+            - name: PROBE_INTERVAL
+              value: "60"
+          volumeMounts:
+            - name: script
+              mountPath: /usr/local/bin/probe-loop.sh
+              subPath: probe-loop.sh
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+      volumes:
+        - name: script
+          configMap:
+            name: policy-prober-script
+            defaultMode: 0755

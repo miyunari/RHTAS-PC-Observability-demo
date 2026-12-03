@@ -1,0 +1,129 @@
+# Red Hat Trusted Artifact Signer (RHTAS) via OLM.
+#
+# Deploys the full keyless signing stack in namespace "rhtas":
+#   Fulcio (certificate authority), Rekor (transparency log),
+#   Trillian (Merkle tree DB, MariaDB auto-provisioned), CT log,
+#   TUF (trust root distribution), TSA (RFC 3161 timestamps).
+#
+# PORTABILITY: this manifest deliberately contains NO cluster-specific
+# values. Certificates use generic subjects, and Fulcio's OIDC config uses
+# the meta-issuer pattern so the same file works on any ROSA-on-AWS cluster
+# (https://<cluster-id>.rh-oidc.s3.<region>.amazonaws.com is covered by
+# "https://*.*.*.amazonaws.com/*"). Cluster-dependent values (TUF root,
+# service URLs) are picked up at apply time by
+# scripts/wire-policy-controller.sh.
+#
+# If you deploy on a different platform (ARO, self-managed OCP on other
+# clouds), adjust metaIssuers below to match that platform's service-account
+# OIDC issuer, e.g.:
+#   self-managed OCP:  issuer "https://kubernetes.default.svc" (already set)
+#   ARO:               issuer "https://*.aro.azure.com/*" type kubernetes
+#
+# Monitoring blocks create ServiceMonitors for every component so a
+# Prometheus (e.g. a COO MonitoringStack) can scrape them later.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rhtas
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: rhtas-operator
+  namespace: openshift-operators
+spec:
+  channel: stable
+  installPlanApproval: Automatic
+  name: rhtas-operator
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+---
+apiVersion: rhtas.redhat.com/v1
+kind: Securesign
+metadata:
+  name: trusted-artifact-signer
+  namespace: rhtas
+  labels:
+    app.kubernetes.io/instance: trusted-artifact-signer
+    app.kubernetes.io/name: trusted-artifact-signer
+    app.kubernetes.io/part-of: trusted-artifact-signer
+spec:
+  ctlog:
+    logs:
+      - prefix: trusted-artifact-signer
+        active: true
+    monitoring:
+      metrics:
+        enabled: true
+      serviceMonitor:
+        enabled: true
+  fulcio:
+    config:
+      # Identities accepted for keyless certificate issuance.
+      # CI builds will sign with a projected service-account token from the
+      # playground namespace (see scripts/wire-policy-controller.sh).
+      oidcIssuers:
+        - clientID: sigstore
+          issuer: https://kubernetes.default.svc
+          issuerURL: https://kubernetes.default.svc
+          type: kubernetes
+      metaIssuers:
+        # covers ROSA clusters on AWS (rh-oidc.s3.<region>.amazonaws.com)
+        - clientID: sigstore
+          issuer: https://*.*.*.amazonaws.com/*
+          type: kubernetes
+    ingress:
+      enabled: true
+    monitoring:
+      metrics:
+        enabled: true
+      serviceMonitor:
+        enabled: true
+    signer:
+      certificateChain:
+        organizationName: RHTAS POC
+        organizationEmail: rhtas-poc@example.com
+  rekor:
+    ingress:
+      enabled: true
+    backFillRedis:
+      enabled: true
+      schedule: 0 0 * * *
+    monitoring:
+      metrics:
+        enabled: true
+      serviceMonitor:
+        enabled: true
+    signer:
+      type: secret
+  trillian:
+    database:
+      create: true
+    monitoring:
+      metrics:
+        enabled: true
+      serviceMonitor:
+        enabled: true
+  tsa:
+    ingress:
+      enabled: true
+    monitoring:
+      metrics:
+        enabled: true
+      serviceMonitor:
+        enabled: true
+    signer:
+      certificateChain:
+        rootCA:
+          organizationName: RHTAS POC
+          organizationEmail: rhtas-poc@example.com
+        intermediateCA:
+          - organizationName: RHTAS POC
+            organizationEmail: rhtas-poc@example.com
+        leafCA:
+          organizationName: RHTAS POC
+          organizationEmail: rhtas-poc@example.com
+  tuf:
+    ingress:
+      enabled: true
