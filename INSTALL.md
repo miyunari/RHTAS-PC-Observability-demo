@@ -42,9 +42,10 @@ numbered order:
 > script) or covered by platform-wide patterns (Fulcio's ROSA meta-issuer).
 > Files call out anything that may need adjusting for a different platform.
 
-Tested on: ROSA 4.19.6 (AWS, default storage class `gp3-csi`), COO `v1.5.5`,
-tempo-product `v0.22.0-6`, opentelemetry-product `v0.158.0`, RHTAS `v1.5.1`,
-policy-controller-operator `v1.1.2` (December 2026).
+Tested on: ROSA 4.19.6 (AWS, default storage class `gp3-csi`), COO `v1.5.5`
+and `v1.5.6`, tempo-product `v0.22.0-6`, opentelemetry-product `v0.158.0`,
+RHTAS `v1.5.1` and `v1.5.2`, policy-controller-operator `v1.1.2` and
+`v1.1.3` (December 2026).
 
 ---
 
