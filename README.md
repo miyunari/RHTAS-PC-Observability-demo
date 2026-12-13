@@ -102,12 +102,29 @@ Fulcio and the timestamp authority join the same trace**.
 ```
 
 Every pod creation in the `playground` namespace triggers the
-`policy.rhtas.com` webhook. The trace shows the full verification path:
-the registry handshake (`401` challenge → token → manifest lookups →
-redirects → signature blobs) under one `POST /validations` span.
+`policy.rhtas.com` webhook. At first glance the trace looks odd — a pile of
+spans all belonging to the same service — but it is one admission decision
+and its outgoing registry calls:
 
-The `401` and `307` responses are the normal Docker Registry protocol, not
-errors.
+```
+POST /validations                     ← root: the admission request (API server → webhook), 234 ms
+├─ GET registry.k8s.io/v2/            401  ← registry handshake: "auth?" (expected, not an error)
+├─ GET registry.k8s.io/token?...      200  ← anonymous pull token for pause:3.9
+├─ GET .../pause/manifests/sha256-…   307  ← manifest lookup → redirect
+├─ GET ...docker.pkg.dev/...          200  ← manifest fetched
+├─ GET .../pause/blobs/sha256:…       307  ← signature blob lookup → redirect
+└─ GET ...s3.dualstack.us-east-1...   200  ← blob fetched (no signature in it)
+```
+
+So the `401` and the `307`s are the normal Docker Registry protocol
+(challenge → token → redirects), not failures. The decision itself is the
+last step: no signature was found for the image, so the webhook denies the
+pod — which is exactly what the prober expects.
+
+Note what is **not** in this trace: for a completely unsigned image the
+webhook never reaches Fulcio, Rekor or TUF — there is nothing to verify, so
+it short-circuits after the registry lookup. The TUF and verification spans
+appear in §3 and §4.
 
 ## 3. See trace continuation into TUF
 
